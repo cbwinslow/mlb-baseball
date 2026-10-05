@@ -10,6 +10,7 @@ Primary public helpers:
 
 - `load_dataframe()` — full-table replace or one-scope replace.
 - `replace_dataframe_scopes()` — bulk replace of multiple independent scopes.
+- `replace_csv_scope()` / `replace_csv_range()` — replace one scope / one key-and-range window of an existing table with caller-rendered CSV text (pure `DELETE` + `COPY`, no DDL).
 - `append_dataframe()` — append-only event/observation history with declared identity columns.
 - `season_already_loaded()` — immutable-past bootstrap optimization for season-scoped APIs.
 - schema-drift warning/error types and column-name sanitization helpers.
@@ -39,6 +40,11 @@ Primary public helpers:
 - Scoped replacement is the idempotency primitive for season/file/game chunks; do not replace it with append unless old rows are meant to remain meaningful observations.
 
 The scope index exists because repeated scoped deletes on large raw tables were measured to degrade badly without it.
+
+### `replace_csv_scope()`
+
+- Deletes one `scope_column = scope_value` slice of a table that already exists, then copies the caller's CSV text (no header, `columns` order). Empty text only clears the scope.
+- Issues **no DDL** (no `CREATE TABLE/INDEX`, no `ALTER`): the table, columns and any scope index come from a numbered migration. Concurrent workers loading different scopes of one table therefore never contend on catalog locks (`CREATE INDEX IF NOT EXISTS` from concurrent writers deadlocked the Kalshi backfill). Used by `mlb_api_datasets.py`.
 
 ### `replace_dataframe_scopes()`
 

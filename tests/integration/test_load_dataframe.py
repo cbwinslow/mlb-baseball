@@ -6,6 +6,7 @@ from mlb_baseball.load import (
     SchemaDriftWarning,
     append_dataframe,
     load_dataframe,
+    replace_csv_scope,
     replace_dataframe_scopes,
     upsert_dataframe,
 )
@@ -322,3 +323,47 @@ def test_upsert_dataframe_rejects_a_null_key_instead_of_piling_up_rows(db_conn, 
     with pytest.raises(ValueError, match="null"):
         upsert_dataframe(db_conn, table, batch, key_column="k")
     db_conn.rollback()
+
+
+def _scope_table(db_conn, drop_tables_after, name):
+    table = drop_tables_after(name)
+    with db_conn.cursor() as cur:
+        cur.execute(f"CREATE TABLE {table} (a text, b text, _item text)")
+    db_conn.commit()
+    return table
+
+
+def test_replace_csv_scope_replaces_only_its_scope(db_conn, drop_tables_after):
+    table = _scope_table(db_conn, drop_tables_after, "raw.test_csv_scope")
+    columns = ["a", "b", "_item"]
+    replace_csv_scope(db_conn, table, columns, "1,x,s1\n2,y,s1\n3,z,s2\n", "_item", "s1")
+    replace_csv_scope(db_conn, table, columns, "9,w,s1\n", "_item", "s1")
+    db_conn.commit()
+
+    with db_conn.cursor() as cur:
+        cur.execute(f"SELECT a, _item FROM {table} ORDER BY a")
+        # the second call replaced s1 only; the s2 row stays
+        assert cur.fetchall() == [("3", "s2"), ("9", "s1")]
+
+
+def test_replace_csv_scope_with_no_rows_clears_the_scope(db_conn, drop_tables_after):
+    table = _scope_table(db_conn, drop_tables_after, "raw.test_csv_scope_empty")
+    columns = ["a", "b", "_item"]
+    replace_csv_scope(db_conn, table, columns, "1,x,s1\n", "_item", "s1")
+    count = replace_csv_scope(db_conn, table, columns, "", "_item", "s1")
+    db_conn.commit()
+
+    assert count == 0
+    with db_conn.cursor() as cur:
+        cur.execute(f"SELECT count(*) FROM {table}")
+        assert cur.fetchone() == (0,)
+
+
+def test_replace_csv_scope_creates_no_index_or_column(db_conn, drop_tables_after):
+    table = _scope_table(db_conn, drop_tables_after, "raw.test_csv_scope_ddl")
+    replace_csv_scope(db_conn, table, ["a", "b", "_item"], "1,x,s1\n", "_item", "s1")
+    db_conn.commit()
+
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM pg_indexes WHERE tablename = 'test_csv_scope_ddl'")
+        assert cur.fetchone() == (0,)

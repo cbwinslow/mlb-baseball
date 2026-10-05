@@ -277,6 +277,40 @@ def replace_csv_range(
         return cur.rowcount
 
 
+def replace_csv_scope(
+    conn: psycopg.Connection,
+    table: str,
+    columns: list[str],
+    csv_text: str,
+    scope_column: str,
+    scope_value: str,
+) -> int:
+    """Replace one scope of an existing table with rows the caller already rendered as
+    CSV text (no header) in ``columns`` order: ``DELETE`` the scope, then ``COPY``.
+
+    Pure DML: no ``CREATE``/``ALTER``/``CREATE INDEX``, so concurrent workers loading
+    different scopes of one table never contend on a catalog lock (``IF NOT EXISTS``
+    DDL from concurrent writers deadlocked in the Kalshi backfill). The table, its
+    columns and any scope index must come from a migration. Empty text only clears
+    the scope. Returns the number of rows copied."""
+    table_ident = _table_identifier(table)
+    with conn.cursor() as cur:
+        cur.execute(
+            sql.SQL("DELETE FROM {table} WHERE {scope} = %s").format(
+                table=table_ident, scope=sql.Identifier(scope_column)
+            ),
+            (scope_value,),
+        )
+        if not csv_text:
+            return 0
+        copy_sql = sql.SQL("COPY {table} ({columns}) FROM STDIN WITH (FORMAT csv)").format(
+            table=table_ident, columns=sql.SQL(", ").join(sql.Identifier(c) for c in columns)
+        )
+        with cur.copy(copy_sql) as copy:
+            copy.write(csv_text)
+        return cur.rowcount
+
+
 def replace_dataframe_scopes(
     conn: psycopg.Connection,
     table: str,

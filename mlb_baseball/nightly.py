@@ -21,7 +21,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from mlb_baseball import ingest
@@ -42,6 +42,10 @@ LOG_TAIL_LINES = 15
 STEP_TIMEOUT_SECONDS = 4 * 3600
 # `repair-runs` is a few quick queries; a hung one must not hold up the retry loop.
 REPAIR_TIMEOUT_SECONDS = 300
+# `coverage` (about 35 minutes) and `repair` walk every table, so they run once a week
+# (Monday, weekday 0). The daily digest still reports `doctor --populated` and
+# schema-watch, which read freshness and the ledger.
+WEEKLY_HEALTH_WEEKDAY = 0
 
 
 # A run that started but has not finished after this long is reported as dead
@@ -271,6 +275,7 @@ class Nightly:
         notify: Callable[[str], object] = alert,
         sleep: Callable[[float], None] = time.sleep,
         marker_path: Path | None = None,
+        today: Callable[[], date] = date.today,
     ) -> None:
         self.command = command
         self._sources = sources
@@ -278,6 +283,7 @@ class Nightly:
         self.notify = notify
         self.sleep = sleep
         self.marker_path = marker_path or default_marker_path()
+        self.today = today
         self.results: list[StepResult] = []
         self._started = datetime.now(UTC)
         self.health_findings: list[str] = []
@@ -395,17 +401,22 @@ class Nightly:
         # Everything from here to `repair` checks the data rather than building it:
         # a finding is reported in one digest and does not fail the night.
         self.step("populated", ["doctor", "--populated"], health=True)
-        self.step(
-            "coverage",
-            ["coverage", "--unexplained", "--missing-only", "--fail-on-gap"],
-            health=True,
-        )
+        weekly = self.today().weekday() == WEEKLY_HEALTH_WEEKDAY
+        if weekly:
+            self.step(
+                "coverage",
+                ["coverage", "--unexplained", "--missing-only", "--fail-on-gap"],
+                health=True,
+            )
+        else:
+            _log("coverage and repair run weekly; skipped tonight")
         # Drift fails the step (a source changed shape; exit 1). An unreachable source is
         # shown as UNCHECKED in the log and in meta.schema_finding but does not alert every
         # night (design: "unchecked instead of failing"). Repair is a dry run
         # until the owner approves `--apply` for production (source-inventory task 6.2).
         self.step("schema-watch", ["schema-watch", "--tolerate-unchecked"], health=True)
-        self.step("repair", ["repair", "--dry-run"], health=True)
+        if weekly:
+            self.step("repair", ["repair", "--dry-run"], health=True)
         written = snapshot_query_stats()
         _log(f"query stats snapshot: {'skipped' if written is None else f'{written} statements'}")
         _log(f"run monitor prune: {'done' if prune_monitor() else 'skipped'}")

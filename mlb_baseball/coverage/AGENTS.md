@@ -43,3 +43,7 @@ No child DOX.
 
 - `ScheduleSettled` (dataset label `raw.mlb_schedule (past games settled)`) flags regular-season and postseason games dated before yesterday that are still Scheduled, Pre-Game, Warmup, In Progress, Live or Delayed: the schedule was not refreshed. Its "table" is a label (`LABEL_SPECS`), like a manifest file.
 - `--probe` also compares next season's schedule once MLB lists games for it.
+
+## Large tables
+
+`engine.ESTIMATED_TABLES` (`raw.kalshi_candle`, `raw.polymarket_price`; 150 GB) report the planner row estimate (`pg_class.reltuples`) instead of `count(*)` and no date range, because both would read the whole table. Their expected-versus-held comes from the ingestion ledger, so the gap result is unaffected. Remove an entry only if the table is small or the scan is cheap again.

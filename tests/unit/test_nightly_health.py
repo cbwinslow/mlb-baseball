@@ -5,7 +5,7 @@ for `mlb <step>`; every database touch is stubbed, so this never reaches Postgre
 
 import json
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -26,7 +26,7 @@ def run_nightly(tmp_path, monkeypatch):
     monkeypatch.setattr(nightly, "snapshot_query_stats", lambda: None)
     monkeypatch.setattr(nightly, "prune_monitor", lambda: True)
 
-    def go(fail: str = ""):
+    def go(fail: str = "", today: date = date(2026, 10, 12)):  # a Monday
         monkeypatch.setenv("FAIL_STEPS", fail)
         alerts: list[str] = []
         marker = tmp_path / "nightly_run.json"
@@ -37,6 +37,7 @@ def run_nightly(tmp_path, monkeypatch):
             notify=alerts.append,
             sleep=lambda s: None,
             marker_path=marker,
+            today=lambda: today,
         )
         return runner.run(), alerts, marker
 
@@ -172,3 +173,12 @@ def test_check_flag_through_the_real_parser_is_quiet_when_healthy(cli_marker, ca
     assert exc.value.code == 0
     assert sent == []
     assert "ok" in capsys.readouterr().out
+
+
+def test_coverage_and_repair_run_only_on_the_weekly_day(run_nightly, tmp_path):
+    # A step named in FAIL_STEPS fails only if it runs, so a failing coverage on a
+    # Tuesday leaves the night clean and silent; on Monday it reaches the digest.
+    _, tuesday_alerts, _ = run_nightly("coverage,repair", today=date(2026, 10, 13))
+    assert tuesday_alerts == []
+    _, monday_alerts, _ = run_nightly("coverage", today=date(2026, 10, 12))
+    assert any("health digest" in a and "coverage" in a for a in monday_alerts)

@@ -184,14 +184,31 @@ def _data_dates(
     return first, last, int(bad)
 
 
+# Two tables hold 150 GB; an exact count(*) and the date-range regex scan each read all of
+# it. Their coverage comes from the ingestion ledger, so rows are the planner's estimate
+# and the date range is left out (openspec change stabilize-and-market-store, task 1.4).
+ESTIMATED_TABLES = frozenset({"raw.kalshi_candle", "raw.polymarket_price"})
+
+
+def _estimated_rows(cur: psycopg.Cursor, table: str) -> int | None:
+    """Planner row estimate from pg_class; None when the table was never analyzed."""
+    cur.execute("SELECT reltuples::bigint FROM pg_class WHERE oid = to_regclass(%s)", (table,))
+    (estimate,) = fetch_one(cur)
+    return int(estimate) if estimate is not None and estimate >= 0 else None
+
+
 def _measure(cur: psycopg.Cursor, dataset: Dataset, probe: bool = False) -> TableReport:
     spec = dataset.spec
     rows: int | None = None
+    estimated = dataset.table in ESTIMATED_TABLES
     if not isinstance(spec, LABEL_SPECS) and _exists(cur, dataset.table):
-        cur.execute(f"SELECT count(*) FROM {dataset.table}")
-        (rows,) = fetch_one(cur)
+        if estimated:
+            rows = _estimated_rows(cur, dataset.table)
+        if rows is None:
+            cur.execute(f"SELECT count(*) FROM {dataset.table}")
+            (rows,) = fetch_one(cur)
 
-    dates = _data_dates(cur, dataset, rows)
+    dates = (None, None, None) if estimated else _data_dates(cur, dataset, rows)
     live = dataset.live.measure(cur, dataset.table) if probe and dataset.live and rows else None
 
     def report(status: str, expectation: str, groups: list[Group]) -> TableReport:

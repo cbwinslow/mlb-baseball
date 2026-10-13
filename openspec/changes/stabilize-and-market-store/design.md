@@ -10,7 +10,12 @@ Evidence, tagged V (checked in this session) or A (assumed). Source: an independ
 - `/mnt/storage` (Postgres data volume) has 690 GB free [V]. Disks are spinning (RAID5) [Opus V].
 - TimescaleDB 2.28 and `pg_duckdb` are installed in `mlb` [V]. Local ClickHouse is 25.8 LTS [V].
 - Sample of 924k Polymarket rows compressed to 0.93 bytes/row in ClickHouse-local [Opus V]. Timescale columnar compression is estimated at 2-8 bytes/row, i.e. 1.5-5 GB for Polymarket [A, to be measured in task 2.2].
+- Order with the odds backfills (`odds-bulk-history`, `odds-history-capture`): retype first; the backfills wait and then write into the typed tables [owner decision 2026-10-13].
 - Nothing downstream reads the two market tables except the connectors, coverage and repair; no views or feature SQL [Opus V].
+
+## Design principle: separable parts
+
+Each stage (download, parse, load, check, alert) is its own part with a narrow, testable interface, so one can be replaced (a loader library, the alert channel, the store engine) without edits elsewhere. In this change: the alert channel sits behind one `alert_command` hook; health checks do not know how loaders work; loaders reach the database only through the shared load helpers and the ledger; readers of the market tables see names and meaning unchanged (spec: market-price-store), so the storage engine can change underneath them. New code follows this; it does not add cross-module reach-ins.
 
 ## Goals / Non-Goals
 

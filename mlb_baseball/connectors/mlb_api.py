@@ -200,6 +200,7 @@ from mlb_baseball.load import (
     load_dataframe,
     replace_dataframe_scopes,
     season_already_loaded,
+    upsert_dataframe,
 )
 from mlb_baseball.net import call_with_retry
 
@@ -736,14 +737,29 @@ def _distinct_roster_person_ids(conn: psycopg.Connection) -> list[int]:
         return [int(row[0]) for row in cur.fetchall()]
 
 
+def _people(person_ids: list[int]) -> list[dict]:
+    """Bios for ``person_ids``. An id the API does not know answers 404 for the whole
+    request, so split the batch until the unknown id is alone, then skip it."""
+    try:
+        data = call_with_retry(
+            _get, "people", {"personIds": ",".join(str(p) for p in person_ids)}, force=True
+        )
+    except requests.exceptions.HTTPError as exc:
+        if exc.response is None or exc.response.status_code != 404:
+            raise
+        if len(person_ids) == 1:
+            logger.warning("mlb_api: no person with id %s; skipped", person_ids[0])
+            return []
+        half = len(person_ids) // 2
+        return _people(person_ids[:half]) + _people(person_ids[half:])
+    return data.get("people", [])
+
+
 def _person_df(person_ids: list[int]) -> pd.DataFrame:
     rows = []
     for i in range(0, len(person_ids), PERSON_BATCH_SIZE):
         batch = person_ids[i : i + PERSON_BATCH_SIZE]
-        data = call_with_retry(
-            _get, "people", {"personIds": ",".join(str(p) for p in batch)}, force=True
-        )
-        for p in data.get("people", []):
+        for p in _people(batch):
             position = p.get("primaryPosition", {})
             rows.append(
                 {
@@ -776,6 +792,39 @@ def _load_person(conn: psycopg.Connection) -> int:
     if df.empty:
         return 0
     return load_dataframe(conn, "raw.mlb_person", df)
+
+
+def _missing_person_ids(conn: psycopg.Connection) -> list[int]:
+    """Roster ids that have no bio row yet.
+
+    ``update()`` refreshes the current-season roster every few minutes but
+    deliberately does not reload every reference table. Without this targeted
+    pass, a player added to a roster after the last full bootstrap stays
+    missing from raw.mlb_person until the next bootstrap — the "roster gap"
+    tracked by ``fresh-database-bootstrap`` task 2.2.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('raw.mlb_person') IS NULL")
+        if fetch_one(cur)[0]:
+            return []  # no bios loaded yet: bootstrap() loads them all
+        cur.execute(
+            "SELECT DISTINCT r.person_id FROM raw.mlb_roster r "
+            "LEFT JOIN raw.mlb_person p ON p.person_id = r.person_id "
+            "WHERE r.person_id IS NOT NULL AND p.person_id IS NULL"
+        )
+        return [int(row[0]) for row in cur.fetchall()]
+
+
+def _load_missing_person(conn: psycopg.Connection) -> int:
+    person_ids = _missing_person_ids(conn)
+    if not person_ids:
+        return 0
+    df = _person_df(person_ids)
+    if df.empty:
+        return 0
+    # Replace only the rows we fetched; a full load_dataframe() truncate would
+    # throw away every already-loaded bio.
+    return upsert_dataframe(conn, "raw.mlb_person", df, key_column="person_id")
 
 
 DRAFT_COLUMNS = [
@@ -3305,6 +3354,9 @@ def update() -> dict[str, int]:
             if season >= FIRST_STANDINGS_YEAR
             else 0,
             "raw.mlb_roster": _load_roster(conn, season),
+            # Only the ids the roster refresh just added; a full person reload
+            # every 5 minutes would be ~20k bio requests for no new information.
+            "raw.mlb_person": _load_missing_person(conn),
             "raw.mlb_transaction": _load_transactions(conn, season),
             "raw.mlb_draft": _load_draft(conn, season) if season >= FIRST_DRAFT_YEAR else 0,
         }

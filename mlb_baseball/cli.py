@@ -195,7 +195,16 @@ def _run_group(names: list[str], mode: str, profile: str) -> bool:
     return any_failed
 
 
-def _run_all(mode: str, profile: str, skip: list[str] | None = None) -> None:
+def _run_all(
+    mode: str, profile: str, skip: list[str] | None = None, *, exit_on_failure: bool = True
+) -> bool:
+    """Run every registered connector's bootstrap()/update().
+
+    Returns True when any connector failed (and exits nonzero by default). The
+    one-command setup path passes ``exit_on_failure=False`` so it can stop
+    before a derived rebuild and print the exact retry command instead of
+    leaving a half-built database behind.
+    """
     # Groups run concurrently (different external servers per group,
     # confirmed no shared-server overlap between groups — see
     # _SAME_SERVER_GROUPS above); connectors within one group stay
@@ -213,16 +222,127 @@ def _run_all(mode: str, profile: str, skip: list[str] | None = None) -> None:
         print(f"mlb {mode}: skipping {', '.join(sorted(skipped))}")
     if not names:
         print(f"mlb {mode}: nothing to do — every connector was --skip'd")
-        return
+        return False
     groups = _concurrency_groups(names)
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(groups)) as pool:
         try:
             results = list(pool.map(lambda names: _run_group(names, mode, profile), groups))
         except Exception as exc:
             logger.error("mlb %s: an entire connector group failed unexpectedly (%s)", mode, exc)
-            sys.exit(1)
-    if any(results):
+            if exit_on_failure:
+                sys.exit(1)
+            return True
+    failed = any(results)
+    if failed and exit_on_failure:
         sys.exit(1)
+    return failed
+
+
+def _setup(args: argparse.Namespace, profile: str, settings: config.Settings) -> int:
+    """One command that proves a new database from an empty PostgreSQL server.
+
+    The order is the one `docs/BOOTSTRAP_RUNBOOK.md` documents, with the same
+    stop rules: a failed preflight, a failed source, or a FAIL in `doctor`
+    stops the chain before a derived rebuild can produce a plausible-looking
+    but incomplete database. Every expensive step is opt-in.
+    """
+    from mlb_baseball import market_store, preflight
+
+    def step(number: int, total: int, title: str) -> None:
+        print(f"\n=== setup {number}/{total}: {title} ===", flush=True)
+
+    total = 6 + (1 if args.with_derived else 0) + (1 if args.market_store else 0)
+
+    step(1, total, "preflight (read-only)")
+    checks, _ = preflight.run(settings, None, with_conform=args.with_derived)
+    for check in checks:
+        print(f"[{'OK' if check.ok else 'FAIL'}] {check.name}: {check.detail}")
+    if any(not check.ok for check in checks):
+        print("\nsetup: preflight failed. Fix the FAIL lines above, then re-run.")
+        return 1
+
+    if args.dry_run:
+        print(
+            "\nsetup: dry run only; nothing was migrated, downloaded or written.\n"
+            "Remove --dry-run to run the chain."
+        )
+        return 0
+
+    step(2, total, "migrate")
+    migrate.main()
+
+    step(3, total, "bootstrap (raw sources)")
+    if args.skip:
+        print(f"skipping: {', '.join(args.skip)}")
+    failed = _run_all("bootstrap", profile, skip=args.skip, exit_on_failure=False)
+    if failed:
+        print(
+            "\nsetup: at least one source failed; the raw layer is incomplete.\n"
+            "Retry its exact command from the log above (for example\n"
+            "  mlb ingest <source> --mode bootstrap),\n"
+            "then re-run `mlb setup`. Nothing derived was rebuilt."
+        )
+        return 1
+
+    step(4, total, "coverage (what is expected vs held)")
+    coverage.run(source=None, table=None, as_json=False, as_markdown=False, light=True)
+
+    step(5, total, "doctor (raw-layer health)")
+    doctor_checks = doctor.run()
+    for check in doctor_checks:
+        status = "ERROR" if check.error else "OK" if check.ok else "FAIL"
+        print(f"[{status}] {check.name}: {check.detail}")
+    print(f"\n{doctor.summarize(doctor_checks)}")
+    if any(not check.ok for check in doctor_checks):
+        print(
+            "\nsetup: doctor reported FAIL/ERROR checks. Fix them at their source before\n"
+            "running a derived rebuild; `mlb setup` stopped here on purpose."
+        )
+        return 1
+
+    if args.market_history:
+        step(6, total, "market history backfills (long; resumable)")
+        print(
+            "This is the multi-day, ~150 GB part: Kalshi candles and Polymarket\n"
+            "price history. It is resumable; interrupting it loses no landed rows."
+        )
+        for source in ("kalshi", "polymarket"):
+            try:
+                require_sources(profile, [source], purpose=f"backfill {source}")
+            except SourceProfileError as exc:
+                print(f"[SKIP] {source}: {exc}")
+                continue
+            print(f"--- {source} backfill ---", flush=True)
+            counts = CONNECTORS[source].backfill_history()
+            for table, count in counts.items():
+                print(f"{table}: {count} rows")
+            print(
+                f"{source}: backfill reported success. Rerun "
+                f"`mlb ingest {source} --mode backfill`\n"
+                "if it stopped early; it skips completed items."
+            )
+
+    if args.with_derived:
+        step(total, total, "derived rebuild (conform -> report -> audit)")
+        conform.run()
+        report.run()
+        from mlb_baseball import audit
+
+        if not audit.print_report("game"):
+            print("\nsetup: audit reported a FAIL; inspect before publishing.")
+            return 1
+
+    if args.market_store:
+        step(total, total, "market time-series store (indexes, optional TimescaleDB)")
+        for action in market_store.enable(dry_run=False):
+            print(action)
+
+    print(
+        "\nsetup: done.\n"
+        "Next: `mlb doctor` for a full health report, and `mlb coverage` for any\n"
+        "remaining source gap (every gap prints the command that closes it)."
+    )
+    return 0
 
 
 def _format_metrics_line(metrics: dict[str, Any]) -> str:
@@ -377,6 +497,72 @@ def main(argv: list[str] | None = None) -> None:
 
     bootstrap_parser = subparsers.add_parser("bootstrap")
     update_parser = subparsers.add_parser("update")
+    setup_parser = subparsers.add_parser(
+        "setup",
+        help="prove a new database end to end: preflight, migrate, bootstrap, coverage, doctor",
+        description=(
+            "Run the documented new-database path in order and stop on the first "
+            "failed hard step. Derived rebuilds and the expensive market history "
+            "backfills are opt-in."
+        ),
+    )
+    setup_parser.add_argument("--profile", choices=sorted(PROFILES))
+    setup_parser.add_argument(
+        "--since-year",
+        type=int,
+        metavar="YEAR",
+        help="bootstrap only seasons from YEAR on (a sample build); sources with no "
+        "season grain still load whole. Default: full history.",
+    )
+    setup_parser.add_argument(
+        "--skip",
+        action="append",
+        default=[],
+        metavar="CONNECTOR",
+        help="exclude this connector from the bootstrap step; repeatable.",
+    )
+    setup_parser.add_argument(
+        "--with-derived",
+        action="store_true",
+        help="after a clean raw layer, run conformance, the gold rebuild and the audit "
+        "(adds hours on a full-history database).",
+    )
+    setup_parser.add_argument(
+        "--market-history",
+        action="store_true",
+        help="also run the long, resumable Kalshi/Polymarket price-history backfills "
+        "(multi-day and ~150 GB on a full build).",
+    )
+    setup_parser.add_argument(
+        "--market-store",
+        action="store_true",
+        help="finish by indexing the market time series and converting it to "
+        "TimescaleDB hypertables when the extension is installed.",
+    )
+    setup_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="run only the read-only preflight and print what would happen.",
+    )
+    market_store_parser = subparsers.add_parser(
+        "market-store",
+        help="index/compress the Kalshi and Polymarket time series (optional TimescaleDB)",
+    )
+    market_store_commands = market_store_parser.add_subparsers(
+        dest="market_store_command", required=True
+    )
+    market_store_status = market_store_commands.add_parser(
+        "status", help="read-only state of the market time-series tables"
+    )
+    market_store_status.add_argument("--table", action="append", default=[], metavar="TABLE")
+    market_store_enable = market_store_commands.add_parser(
+        "enable",
+        help="create indexes, convert to hypertables and enable compression (idempotent)",
+    )
+    market_store_enable.add_argument("--table", action="append", default=[], metavar="TABLE")
+    market_store_enable.add_argument(
+        "--dry-run", action="store_true", help="print the exact steps; change nothing"
+    )
     for profile_parser in (ingest_parser, bootstrap_parser, update_parser):
         profile_parser.add_argument("--profile", choices=sorted(PROFILES))
     for since_parser in (ingest_parser, bootstrap_parser):
@@ -1787,6 +1973,31 @@ def main(argv: list[str] | None = None) -> None:
         _run_all("bootstrap", profile, skip=args.skip)
     elif args.command == "update":
         _run_all("update", profile, skip=args.skip)
+    elif args.command == "setup":
+        sys.exit(_setup(args, profile, settings))
+    elif args.command == "market-store":
+        from mlb_baseball import market_store
+
+        selected = args.table or None
+        try:
+            if args.market_store_command == "status":
+                from mlb_baseball.db import get_connection
+
+                with get_connection() as conn:
+                    with conn.cursor() as cur:
+                        has_extension = market_store.extension_installed(cur)
+                    market_rows = market_store.status(conn, selected)
+                print(market_store.format_status(market_rows, has_extension=has_extension))
+            else:
+                for action in market_store.enable(tables=selected, dry_run=args.dry_run):
+                    print(action)
+                if args.dry_run:
+                    print("\nmarket-store: dry run only; nothing changed.")
+        except ValueError as exc:
+            parser.error(str(exc))
+        except RuntimeError as exc:
+            print(f"market-store: {exc}")
+            sys.exit(1)
     elif args.command == "odds-capture":
         for table, count in odds_capture.run().items():
             print(f"{table}: {count} rows")

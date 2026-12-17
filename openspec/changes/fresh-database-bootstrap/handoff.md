@@ -17,6 +17,12 @@
 
 ## Traps found so far
 
+- **A second database on the same machine bootstraps empty.** The resume state is
+  `downloads/<source>/manifest.json` (`status: loaded` per file), which carries no
+  database identity: on 2026-11-08 `retrosheet_event`/`retrosheet_box` reported
+  success with 0 rows in <1s against `mlb_fresh_rehearsal_20261108` because
+  production had already marked those archives loaded. A fresh clone is fine; a
+  rebuild or restore is not. Tracked in `tasks.md` 2.1.
 - The nightly conform rebuilds `core.play` / `core.pitch` in one transaction
   (~75 min: `build_plays` 2741s + `build_pitches` 1751s) and holds exclusive
   locks on `core.*` the whole time, so any `doctor`/`coverage` run during that

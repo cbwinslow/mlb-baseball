@@ -177,8 +177,10 @@ def _load_archive(
     # Resuming a bootstrap that failed partway through (e.g. a parser bug
     # hit on one archive) shouldn't force every already-loaded archive
     # through cwevent/cwgame again — that's real time on a full historical
-    # run. force=True (used by update()) always bypasses this.
-    if not force and manifest.load_manifest(SOURCE).get(filename, {}).get("status") == "loaded":
+    # run. force=True (used by update()) always bypasses this. The marker is
+    # trusted only when it names this database: one download directory serves
+    # every database on the machine (see manifest.loaded_here).
+    if not force and manifest.loaded_here(manifest.load_manifest(SOURCE).get(filename, {})):
         return {}
     archive_path = manifest.download(SOURCE, filename, url, force=force)
     if archive_path is None:

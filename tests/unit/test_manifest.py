@@ -258,3 +258,43 @@ def test_supersede_twice_in_the_same_second_does_not_collide(tmp_path, monkeypat
 
     kept = sorted(p.name for p in (tmp_path / "src" / "_superseded").iterdir())
     assert kept == ["20261002T120000Z", "20261002T120000Z-1"]
+
+
+def test_load_marker_is_scoped_to_the_database_that_wrote_it(tmp_path, monkeypatch):
+    """One download directory serves every database on the machine, so a bare
+    "loaded" flag said nothing about which one (2026-11-08: a second database
+    bootstrapped "successfully" with 0 rows in under a second)."""
+    monkeypatch.setattr(manifest, "DOWNLOADS_ROOT", tmp_path)
+    monkeypatch.setenv("DATABASE_URL", "postgresql:///mlb_rehearsal")
+
+    manifest.mark_status("retrosheet_event", "2020seve.zip", "loaded")
+
+    entry = manifest.load_manifest("retrosheet_event")["2020seve.zip"]
+    assert entry["loaded_database"] == "mlb_rehearsal"
+    assert manifest.loaded_here(entry)
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql:///some_other_database")
+    assert not manifest.loaded_here(entry)
+
+
+def test_load_marker_written_before_database_was_recorded_is_not_trusted(monkeypatch):
+    # Existing manifests carry only status="loaded". Treating that as "already
+    # in this database" is exactly the silent-empty-bootstrap bug, so an
+    # unlabelled marker must force a reload (the downloaded file is reused).
+    monkeypatch.setenv("DATABASE_URL", "postgresql:///mlb_rehearsal")
+
+    assert not manifest.loaded_here({"status": "loaded"})
+    assert not manifest.loaded_here({"status": "downloaded"})
+    assert not manifest.loaded_here({})
+
+
+def test_load_marker_without_a_configured_database_is_never_trusted(tmp_path, monkeypatch):
+    # A download-only command with no DATABASE_URL must not claim a load.
+    monkeypatch.setattr(manifest, "DOWNLOADS_ROOT", tmp_path)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    manifest.mark_status("retrosheet", "rosters.zip", "loaded")
+
+    entry = manifest.load_manifest("retrosheet")["rosters.zip"]
+    assert entry["loaded_database"] == ""
+    assert not manifest.loaded_here(entry)

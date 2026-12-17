@@ -928,6 +928,50 @@ def test_update_does_not_touch_reference_personnel_stat_data(db_conn):
         assert cur.fetchone()[0] == bootstrap_only_count
 
 
+def test_update_loads_a_bio_for_a_roster_id_added_after_bootstrap(db_conn):
+    # fresh-database-bootstrap 2.2: update() refreshes the current roster but
+    # deliberately does not reload every bio, so a player who joins the roster
+    # after the last bootstrap used to stay absent from raw.mlb_person until
+    # the next full bootstrap. The targeted pass must close only that gap.
+    with _mocked_statsapi():
+        mlb_api.bootstrap()
+
+    with db_conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO raw.mlb_roster (person_id, _season) VALUES (%s, %s)",
+            ("99", "2026"),
+        )
+    db_conn.commit()
+
+    requested: list[list[int]] = []
+
+    def fake_get(endpoint, params=None, **kwargs):
+        if endpoint == "people":
+            ids = [int(value) for value in params["personIds"].split(",")]
+            requested.append(ids)
+            return {
+                "people": [
+                    {"id": person_id, "fullName": f"Player {person_id}", "active": True}
+                    for person_id in ids
+                ]
+            }
+        return _fake_get(endpoint, params, **kwargs)
+
+    with patch.object(mlb_api, "_get", side_effect=fake_get):
+        assert mlb_api._load_missing_person(db_conn) == 1
+
+    assert requested == [[99]]
+    with db_conn.cursor() as cur:
+        cur.execute("SELECT full_name FROM raw.mlb_person WHERE person_id = '99'")
+        assert cur.fetchone() == ("Player 99",)
+
+    requested.clear()
+    with patch.object(mlb_api, "_get", side_effect=fake_get):
+        assert mlb_api._load_missing_person(db_conn) == 0
+
+    assert requested == []  # nothing missing: no bio request at all
+
+
 def test_bootstrap_is_idempotent_for_reference_personnel_stat_data(db_conn):
     with _mocked_statsapi():
         mlb_api.bootstrap()

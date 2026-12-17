@@ -10,6 +10,7 @@
 ## 2. Fix what the rehearsal finds
 
 - [ ] 2.1 For each failure or hidden manual step, fix it at its originating layer with a test that starts from an empty schema. Verify: one task line added per finding; each closes with a passing test.
+  - **Finding (2026-11-08): a second database on the same machine bootstraps empty, silently.** `downloads/<source>/manifest.json` records `status: "loaded"` per archive with no database identity. On `mlb_fresh_rehearsal_20261108`, `retrosheet_event` and `retrosheet_box` both reported `success` with **0 rows in under a second** while every archive was already marked `loaded` by the production database. A fresh clone (no manifest) is unaffected; a rebuild-after-restore or any second database gets empty raw tables and a successful run record. Needs a decision: record the target database in the manifest entry (reuse the downloaded file, re-parse when the database differs) or move load-state into `meta` where it is naturally per-database.
 - [ ] 2.2 Decide and record how the price backfills and `raw.mlb_person` roster gap join the new-user path (new ADR if the decision is hard to reverse).
 
 ## 3. One command for a new user

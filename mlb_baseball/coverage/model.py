@@ -387,7 +387,7 @@ class ManifestFiles:
             for entry in manifest.load_manifest(self.source).values()
             if entry.get("status") != "reference"
         ]
-        loaded = sum(1 for entry in entries if entry.get("status") == "loaded")
+        loaded = sum(1 for entry in entries if manifest.loaded_here(entry))
         return [Group("files", len(entries), loaded)]
 
 

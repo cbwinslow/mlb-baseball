@@ -122,15 +122,47 @@ def mark_status(
     doesn't exist yet (rather than silently doing nothing — the previous
     guard-on-existing-entry version made this a silent no-op whenever
     called without a prior download() call for that exact filename, e.g.
-    whenever a connector's test mocks download() directly)."""
+    whenever a connector's test mocks download() directly).
+
+    A ``loaded`` status also records which database the file was loaded into.
+    One download directory serves every database on the machine, so without
+    that the marker claimed a *different* database already held the rows. See
+    :func:`loaded_here`."""
     manifest = load_manifest(source)
     entry = manifest.setdefault(filename, {})
     entry["status"] = status
+    if status == "loaded":
+        entry["loaded_database"] = _current_database()
     if parser_version is not None:
         entry["parser_version"] = parser_version
     if schema_columns is not None:
         entry["schema_fingerprint"] = schema_fingerprint(schema_columns)
     save_manifest(source, manifest)
+
+
+def _current_database() -> str:
+    """Name of the database this process writes to, or "" when DATABASE_URL is
+    not configured (a download-only command run outside the project)."""
+    from mlb_baseball import db  # local: keeps manifest importable without a DB
+
+    try:
+        return db.database_name()
+    except RuntimeError:  # DATABASE_URL unset
+        return ""
+
+
+def loaded_here(entry: dict) -> bool:
+    """True when a manifest entry says the file's rows are already in *this*
+    database.
+
+    A marker written before the database was recorded carries no evidence
+    either way; it is not treated as "already loaded" here, because one
+    manifest serves every database on the machine and a rebuild into a second
+    database must reload rather than silently produce empty tables. Re-parsing
+    costs CPU only — the downloaded file is still reused."""
+    if entry.get("status") != "loaded":
+        return False
+    return bool(entry.get("loaded_database")) and entry["loaded_database"] == _current_database()
 
 
 def persist_artifact(

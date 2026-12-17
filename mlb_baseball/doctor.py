@@ -321,6 +321,33 @@ def _silent_runs() -> Check:
     return Check("silent ingestion runs", False, detail)
 
 
+def _market_time_series() -> Check:
+    """Report (never fail on) the optional market time-series store.
+
+    Read-only and catalogue-only: it reads ``pg_class.reltuples`` and Timescale
+    metadata, never ``count(*)`` over the 100+ GB histories. A stock PostgreSQL
+    database is a valid state, so this check is informational unless the
+    Timescale conversion is half-done (a hypertable with compression disabled).
+    """
+    from mlb_baseball import market_store
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            has_extension = market_store.extension_installed(cur)
+        rows = market_store.status(conn)
+    present = [row for row in rows if row.exists]
+    hypertables = [row for row in present if row.hypertable]
+    uncompressed = [row.table for row in hypertables if not row.compression_enabled]
+    detail = (
+        f"{len(present)}/{len(rows)} tables present, "
+        f"{'TimescaleDB' if has_extension else 'plain PostgreSQL'}, "
+        f"{len(hypertables)} hypertable(s)"
+    )
+    if uncompressed:
+        detail += f"; compression off on {', '.join(uncompressed)}"
+    return Check("market time series", True, detail)
+
+
 # (name, check_fn) — every entry runs independently and defensively: a bug or
 # an unexpected DB state in any one check must never prevent the rest from
 # reporting, since that's exactly the "doctor itself is broken" failure mode
@@ -332,6 +359,7 @@ _CORE_CHECKS = [
     ("pg_stat_statements", _pg_stat_statements_enabled),
     ("analytics extensions", _analytics_extensions_enabled),
     ("optional extensions", _optional_extensions),
+    ("market time series", _market_time_series),
     ("stale ingestion runs", _stale_ingestion_runs),
     ("silent ingestion runs", _silent_runs),
     ("metric catalog", _metric_catalog_in_sync),

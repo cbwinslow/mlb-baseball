@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from mlb_baseball import cli, coverage, manifest
+from mlb_baseball import cli, coverage, db, manifest
 from mlb_baseball.coverage.model import (
     SCHEDULE_SETTLED_LABEL,
     Dataset,
@@ -384,7 +384,7 @@ def test_manifest_files_not_loaded_are_missing(tmp_path, monkeypatch):
     manifest.save_manifest(
         "retrosheet_box",
         {
-            "1871box.zip": {"status": "loaded"},
+            "1871box.zip": {"status": "loaded", "loaded_database": db.database_name()},
             "1890sbox.zip": {"status": "downloaded"},
             "TEAMABR.TXT": {"status": "reference"},
         },
@@ -395,6 +395,22 @@ def test_manifest_files_not_loaded_are_missing(tmp_path, monkeypatch):
     row = report.tables[0]
     assert (row.expected, row.held, row.missing) == (2, 1, 1)
     assert row.fix == "mlb ingest retrosheet_box"
+
+
+def test_manifest_load_marker_from_another_database_is_not_coverage(tmp_path, monkeypatch):
+    # The download directory is shared by every database on the machine, so a
+    # "loaded" marker that names a different database proves nothing about this
+    # one -- reporting it as held is how a second database looks complete while
+    # its tables are empty.
+    monkeypatch.setattr(manifest, "DOWNLOADS_ROOT", tmp_path)
+    manifest.save_manifest(
+        "retrosheet_box",
+        {"1871box.zip": {"status": "loaded", "loaded_database": "some_other_database"}},
+    )
+    row = coverage.collect(
+        source="retrosheet_box", table="downloads/retrosheet_box/manifest.json"
+    ).tables[0]
+    assert (row.expected, row.held, row.missing) == (1, 0, 1)
 
 
 def test_manifest_missing_file_is_reported_not_silent(tmp_path, monkeypatch):

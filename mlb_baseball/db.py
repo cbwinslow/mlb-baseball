@@ -44,6 +44,17 @@ def get_connection() -> psycopg.Connection:
     return psycopg.connect(database_url())
 
 
+def database_name() -> str:
+    """The database this process is configured to write to (from DATABASE_URL).
+
+    Used where a cached/on-disk artifact has to be tied to the database it was
+    loaded into -- several databases on one machine share the same download
+    directory, so a bare "already loaded" flag says nothing about which one.
+    """
+    value = psycopg.conninfo.conninfo_to_dict(database_url()).get("dbname")
+    return str(value) if value else ""
+
+
 def apply_batch_session_settings(conn: psycopg.Connection) -> None:
     """Apply `_batch_session_settings()` to `conn`. Call once, right after
     opening the connection, from `mlb conform` / `mlb predict` only -- never

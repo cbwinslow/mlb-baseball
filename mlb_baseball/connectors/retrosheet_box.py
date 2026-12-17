@@ -241,7 +241,9 @@ def _parse_archive(archive_path: Path, group: str) -> dict[int, dict[str, pd.Dat
 def _load_archive(
     conn: psycopg.Connection, filename: str, url: str, group: str, *, force: bool = False
 ) -> dict[str, int]:
-    if not force and manifest.load_manifest(SOURCE).get(filename, {}).get("status") == "loaded":
+    # Trusted only when the marker names this database (see loaded_here):
+    # rebuilding into a second database must reload, not report success empty.
+    if not force and manifest.loaded_here(manifest.load_manifest(SOURCE).get(filename, {})):
         return {}
     archive_path = manifest.download(SOURCE, filename, url, force=force)
     if archive_path is None:
